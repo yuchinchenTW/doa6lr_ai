@@ -57,6 +57,9 @@ MT_IDLE, MT_STRIKE, MT_HIT, MT_THROWN = 2, 1, 3, 5
 # 3 strike, 16 throw startup, 5 hold, 0 idle / guard / movement.
 MK_STRIKES, MK_THROW, MK_HOLD = (2, 3), 16, 5
 PH_STARTUP, PH_ACTIVE, PH_RECOVERY = 0, 1, 2
+CHAR25_JAB_STRING = (176, 8074, 8075)
+# Character 3's rush changes from high punches to mid punches on 8473.
+CHAR3_RUSH_TYPES = {8470: 0, 8471: 0, 8472: 0, 8473: 2, 8474: 2, 8475: 2}
 # Move ids of hit-reaction animations seen so far: 24003..25782. Being in one
 # means an input will not come out, whatever MoveType says.
 HIT_REACTION = (24000, 27000)
@@ -139,6 +142,8 @@ RECIPE_POOL = {
     # and the one-hit options. All buttons + horizontals, all string branches.
     30: {"default": ["S,S,S,S", "P,P,P,P", "P,P,K", "K,K,K", "6P,K,K", "P,P,2K", "S", "P"],
          176:       ["P,P,P", "P,K", "P,2K", "S,S,S,S", "P", "S"],
+         "2K hit":  ["P", "PK"],
+         "jab hit": ["K"],
          "lowkick":  ["P", "6P,K,K", "S"]},
     # Kula: 8PP (+19 stun), PPK (safe pressure), 6PP (+23 stun on CH), KKK
     # (bound), PP6P; 8K launches on a normal hit (15 f) with 9PK / 6PP as
@@ -345,6 +350,76 @@ class StartupTable:
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=1)
         self.dirty = False
+
+
+def mai_recovery_guard(move, strike_type, our_move, our_type, guarded_move=None):
+    """Guard height against character 3 while Mai cannot start a hold."""
+    if (move, strike_type) == (8052, 0):
+        return "crouch"  # can begin during the opponent's preceding throw
+    if ((our_move, our_type) == (8237, MT_HOLD_HIT)
+            and move in (176, 8085) and strike_type == 0):
+        return "crouch"  # buffer guard on the first high after their return hold
+    if (guarded_move == 176 and (move, strike_type) == (8085, 0)
+            and not HIT_REACTION[0] <= our_move < HIT_REACTION[1]):
+        return "crouch"
+    if (guarded_move in CHAR3_RUSH_TYPES and (move, strike_type) == (8072, 1)
+            and our_type in (MT_IDLE, MT_STRIKE, MT_HIT)
+            and not HIT_REACTION[0] <= our_move < HIT_REACTION[1]):
+        return "crouch"
+    if (move in CHAR3_RUSH_TYPES and strike_type == CHAR3_RUSH_TYPES[move]
+            and (our_type in (MT_IDLE, MT_STRIKE) or 16000 <= our_move < 16100)
+            and not HIT_REACTION[0] <= our_move < HIT_REACTION[1]):
+        return "crouch" if strike_type == 0 else "stand"
+    if our_type not in (MT_IDLE, MT_STRIKE) or our_move not in (10, 13, 75, 8100, 8108, 8128, 8129):
+        return None
+    if (move, strike_type) in ((8077, 5), (178, 4), (181, 5)):
+        return "crouch"
+    if (move, strike_type) in ((8064, 2), (8065, 2), (8479, 2), (8150, 3)):
+        return "stand"
+    return None
+
+
+def jab_string_guard_release(g, mv, kind, phase, strike_type, now, frame_ms):
+    """Keep standing guard through the gaps between char 25's three high punches."""
+    if kind == MK_THROW:
+        return "throw"
+    if now >= g["until"]:
+        return "timeout"
+    if kind in MK_STRIKES and mv in CHAR25_JAB_STRING and strike_type == 0:
+        if mv != g["mv"]:
+            g["mv"] = mv
+            g["until"] = now + 0.8
+            print(f"        ={g['idx']} keeping stand guard for jab {mv}")
+        g["last_jab"] = now
+        if mv == CHAR25_JAB_STRING[-1] and phase == PH_RECOVERY:
+            return "recovery"
+        return None
+    if kind == 0 and mv == 0:
+        # A transient neutral sample between punches should not lift H.
+        if g["mv"] != CHAR25_JAB_STRING[-1] and now - g["last_jab"] < 2 * frame_ms / 1000:
+            return None
+        return "idle"
+    return "newstrike"
+
+
+def hold_probe_wait(remaining, frame_ms, lag_ms, elapsed_ms, min_remaining,
+                    in_stun, vertical_lead):
+    """Seconds available to probe facing, or None when a guard should start now."""
+    if in_stun:
+        return 0.0
+    probe_ms = 0 if lag_ms > 80 else min(150, lag_ms + 25)
+    if remaining is None:
+        return probe_ms / 1000
+    available = remaining * frame_ms - elapsed_ms
+    minimum = max(min_remaining, round(lag_ms / frame_ms) + 3) if lag_ms > 80 else min_remaining
+    if remaining < minimum:
+        return None
+    # Allow for a facing reversal, any vertical lead, and the game sampling H.
+    reserve = lag_ms + frame_ms + (20 if probe_ms else 0) + (17 if vertical_lead else 0)
+    budget = available - reserve
+    if budget < min(lag_ms, probe_ms):
+        return None
+    return min(probe_ms, budget) / 1000
 
 
 def main():
@@ -957,6 +1032,7 @@ def main():
 
     facing_state = [True]
     facing_fixes = [0]
+    hold_facing_fixes = [0]
 
     last_probe = [0.0]
     facing_dirty = [True]       # sides may have swapped since the last probe:
@@ -1298,7 +1374,7 @@ def main():
     # 0.138 s, miss, and need two re-presses to land at 0.36 s.
     btn_at = [0.0]
 
-    def combo_press(step):
+    def combo_press(step, *, confirm_punch=False, branch_from=None):
         (dx, dy), btn, tok, motion = (step + ([],))[:4]
         if btn is None:
             # bare direction: hold it through the previous move's recovery so
@@ -1314,6 +1390,10 @@ def main():
                 btn_at[0] = dir_touched[0]
             return tok
         dash = bool(motion) and motion[-1] == ((dx, dy))
+        if confirm_punch and motion:
+            foe.refresh()
+            if foe.get("MoveKind") not in (8, 9) or foe.get("CurrentHealth") == 0:
+                return None
         for mdx, mdy in motion:                      # 236P: tap 2, tap 3, then 6+P
             mn = dirs_to_names(mdx if facing_state[0] else -mdx, mdy)
             inj.down(mn); time.sleep(0.033); inj.up(mn); time.sleep(0.017)
@@ -1322,7 +1402,7 @@ def main():
         if not names:
             inj.up(["left", "right", "up", "down"])   # S with back held is 4S
             quiet = time.perf_counter() - dir_touched[0]
-            if quiet < 0.10:                           # let the 4/6 buffer expire
+            if quiet < 0.10 and branch_from is None:   # let the 4/6 buffer expire for a fresh move
                 time.sleep(0.10 - quiet)
         horiz, vert = dirs_to_names(sdx, 0), dirs_to_names(0, dy)
         if dash and horiz:
@@ -1377,6 +1457,27 @@ def main():
                 time.sleep(0.05 if in_string[0] else 0.017)
             # the vertical goes down WITH the button (down alone a frame ahead
             # is a sidestep: 2T came out as id 32)
+            if branch_from is not None:
+                # A hit-confirmed string button belongs to the opener. Once
+                # Mai is idle the same button starts an unrelated attack.
+                me.refresh()
+                foe.refresh()
+                if (me.get("CurrentMove") != branch_from or me.get("MoveType") != MT_STRIKE
+                        or me.get("Phase") not in (PH_ACTIVE, PH_RECOVERY)
+                        or foe.get("MoveKind") not in (8, 9)
+                        or min(me.get("CurrentHealth"), foe.get("CurrentHealth")) <= 0):
+                    return None
+                if branch_from == 181 and foe.get("MoveKind") == 9 and not airborne_2k_in_range():
+                    return None
+            elif confirm_punch:
+                # Live P and 236P follow-ups can lose their opening during
+                # the neutral buffer or motion. Check at button-down.
+                reach, _ = distance()
+                foe.refresh()
+                if (foe.get("MoveKind") not in (8, 9)
+                        or foe.get("CurrentHealth") == 0 or not 0 <= reach <= step_reach(step)):
+                    inj.up(horiz)
+                    return None
             inj.down(vert + [btn])
         # Every branch above has just put the button down, so this one line
         # is the button instant for all of them and none of them had to be
@@ -1539,7 +1640,7 @@ def main():
 
     oracle_seen = [None]        # ms from horizontal press to walk id, last hold
 
-    def oracle_hold(kind, button="free", wait=0.040):
+    def oracle_hold(kind, button="free", wait=0.040, *, guard_on_flip=False):
         """Hold with the horizontal pressed one frame early as a facing probe.
 
         Screen left/right is not world X, and the sides swap all the time
@@ -1554,6 +1655,8 @@ def main():
         dx, dy = holds[kind]
         sdx = dx if facing_state[0] else -dx
         horiz = dirs_to_names(sdx, 0)
+        vert = dirs_to_names(0, dy)
+        diagonal_prepared = False
         flipped = False
         if horiz:
             me.refresh()
@@ -1586,12 +1689,19 @@ def main():
                 facing_state[0] = not facing_state[0]
                 facing_fixes[0] += 1
                 flipped = True
+                if guard_on_flip:
+                    return None, flipped  # horizontal released; caller takes over guarding
+                hold_facing_fixes[0] += 1
                 sdx = -sdx
                 horiz = dirs_to_names(sdx, 0)
-                inj.down(horiz)
+                # Minato's low hold needs a clean down-back after reversing.
+                # Set both directions during the existing correction delay.
+                diagonal_prepared = my_char == 35 and kind == "low" and dy < 0
+                inj.down(horiz + vert if diagonal_prepared else horiz)
                 time.sleep(0.020)          # a frame, or S alone = Fatal Rush
-        vert = dirs_to_names(0, dy)
-        if vert and vert_lead[0]:
+        if diagonal_prepared:
+            inj.down([button])
+        elif vert and vert_lead[0]:
             # "down alone one call early starts a crouch and H becomes a
             # crouch guard" held for the characters this was measured on, but
             # Minato's 1H came out as 4H 49 times in 112 (the catch animation
@@ -1634,7 +1744,10 @@ def main():
         if last_probe[0] == 0.0 and abs(fx - mx) > 40:
             facing_state[0] = fx > mx          # only until the first probe
         d = ((mx - fx) ** 2 + (mz - fz) ** 2) ** 0.5
-        if not pos_ok[0] and time.perf_counter() - pos_ok[1] > 1.0:
+        # Rebuilding position rows can span several attacks. Keep using the
+        # current coordinates during an attack and retry on a neutral tick.
+        can_scan = foe.get("MoveKind") == 0 and me.get("MoveType") not in (MT_HIT, MT_THROWN)
+        if can_scan and not pos_ok[0] and time.perf_counter() - pos_ok[1] > 1.0:
             pos_ok[1] = time.perf_counter()
             if fix_pos_rows():
                 pos_ok[0] = True
@@ -1653,7 +1766,7 @@ def main():
             pos_last[1] = time.perf_counter()
         if d > POS_MAX_D or d != d:
             pos_suspect[0] = time.perf_counter()
-        if (d > POS_MAX_D or d != d or stuck) and time.perf_counter() - pos_warn[0] > 5.0 \
+        if can_scan and (d > POS_MAX_D or d != d or stuck) and time.perf_counter() - pos_warn[0] > 5.0 \
                 and me.get("CurrentHealth") > 0 and foe.get("CurrentHealth") > 0:
             if stuck:
                 pos_zero[0] = time.perf_counter()
@@ -1691,6 +1804,9 @@ def main():
                     facing_state[0] = not facing_state[0]
                     swap_flips[0] += 1
         return d, facing_state[0]
+
+    def airborne_2k_in_range():
+        return pos_ok[0] and 0 < distance()[0] <= args.combo_range
 
     # ---------------------------------------------------------------- probe
     if args.probe:
@@ -1742,13 +1858,15 @@ def main():
     # last touched so a directionless input can wait for neutral.
     dir_touched = [0.0]
     _DIRS = {"left", "right", "up", "down"}
+    # KeyboardInjector tracks physical keys; the other backends track names.
+    dir_keys = {n: getattr(inj, "binds", {}).get(n, n) for n in _DIRS}
     _orig_down, _orig_up = inj.down, inj.up
     def _down(names):
-        if _DIRS & set(names):
+        if any(dir_keys[n] not in inj.held for n in names if n in dir_keys):
             dir_touched[0] = time.perf_counter()
         return _orig_down(names)
     def _up(names):
-        if _DIRS & set(names):
+        if any(dir_keys[n] in inj.held for n in names if n in dir_keys):
             dir_touched[0] = time.perf_counter()
         return _orig_up(names)
     inj.down, inj.up = _down, _up
@@ -2059,7 +2177,7 @@ def main():
     no_reaction = 0
     last_phase, last_move = None, None
     episode = None          # the strike currently in startup, see below
-    unknown_seen = {}       # move id -> times guarded with no startup yet
+    unknown_seen = {}       # (opponent, move) -> sightings without a known startup
     keys_held_count = [0]   # holds fired while a bound key was already down
     skipped_note = [None]   # last foe move we reported skipping
     # where OUR health goes: (foe move id, what we were doing) -> damage
@@ -2067,11 +2185,25 @@ def main():
     dmg_by_state = {}
     history = []            # (t, foe move, foe kind, foe phase, my move, my type)
     throw_dumps = [0, None, 0.0]   # count, last foe move dumped, when
-    last_my_hp = me.get("CurrentHealth")
     last_action = ["none", 0.0]     # what we last did and when
     ducked = punished = 0
     approach_hits = [0]
     guarding = None         # our non-blocking guard, see the tick loop
+
+    def start_strike_guard(crouch, move, startup_frame, *, jab_fighters=None):
+        nonlocal guarding, guards, last_fire, armed
+        names = ["down"] if crouch else []
+        inj.down(names + ["free"])
+        last_fire = time.perf_counter()
+        guards += 1
+        guarding = {"names": names, "mv": move, "t0": last_fire,
+                    "until": last_fire + 0.8, "crouch": crouch,
+                    "known": startup_frame, "idx": guards}
+        if jab_fighters is not None:
+            guarding.update(jab_fighters=jab_fighters, last_jab=last_fire)
+        armed = False
+        last_action[:] = ["guard", last_fire]
+
     gauge_seen = {"me": [10**9, -1], "foe": [10**9, -1]}   # min, max
     breaks = [0, 0]         # break holds, break blows thrown
     gauge_spent = [0, 0]    # [spent this round, field value at last check]
@@ -2088,7 +2220,7 @@ def main():
     zoning = None           # the back key we are holding to keep distance
     zone_t0 = [0.0, 0.0]    # when zoning started, distance then (wall check)
     precrouch = None        # keys held while we sit under a fast throw's reach
-    danger_cache = {"char": None, "t": 0.0, "reach": None, "mv": None, "su": None}
+    danger_cache = {"fighters": None, "t": 0.0, "reach": None, "mv": None, "su": None}
     danger_stats = [0, 0]   # pre-crouch episodes, danger back-offs
     # Throw them first. Inside a fast throw's reach nothing reactive works
     # (7 frames + 2 of lag), a poke is a 15-frame race we lose, but our own
@@ -2189,10 +2321,15 @@ def main():
         whiffs. A throw counts once its startup is learned at <= 8 frames
         and its answers have failed 4+ times at under 30%."""
         now = time.perf_counter()
-        if danger_cache["char"] == fchar and now - danger_cache["t"] < 1.0:
+        matchup = (my_char, fchar)
+        if danger_cache["fighters"] == matchup and now - danger_cache["t"] < 1.0:
             return danger_cache["reach"]
         best, best_mv, best_su = None, None, None
         for mv_s, ent in throws_seen.get(str(fchar), {}).items():
+            # Mai can interrupt char 3's slow dash throw on reaction. Treating
+            # its entire reach as unsafe kept her retreating out of jab range.
+            if counter_8165 and mv_s == "8165":
+                continue
             su = startup.get(fchar, int(mv_s))
             reach = ent.get("reach")
             hi = throw_hi(fchar, int(mv_s))
@@ -2210,7 +2347,7 @@ def main():
                 n >= 6 and ok / n < 0.6 and throw_cost(fchar, int(mv_s)) >= 300)
             if bad and (best is None or reach > best):
                 best, best_mv, best_su = reach, int(mv_s), su
-        danger_cache.update(char=fchar, t=now, reach=best, mv=best_mv, su=best_su)
+        danger_cache.update(fighters=matchup, t=now, reach=best, mv=best_mv, su=best_su)
         return best
 
     def pick_answer(ch, tmv, default, options=("duck", "back", "side", "lowkick", "hopkick"),
@@ -2337,7 +2474,9 @@ def main():
     def pick_escape(ch, st_mv, cmd):
         """Same scoring as the throw answers: keep the guess for the
         CommandCode until it has failed twice, then the best (ok+1)/(n+2)."""
-        st = throw_esc.setdefault(f"cmd{cmd or 0}", {})
+        if st_mv is None or not cmd:
+            return "T"
+        st = throw_esc.get(f"cmd{cmd}", {})
         default = ESCAPE_GUESS.get(cmd, "T")
         d = st.get(default, [0, 0])
         if d[1] < 2 or (d[0] + 1) / (d[1] + 2) >= 0.5:
@@ -2372,7 +2511,10 @@ def main():
         inj.up(["throw"] + names)
 
     wait_failed = {}        # throw start move -> times we stood for a T throw and the break failed
-    far_whiff = {}          # throw start move -> consecutive whiffs seen from 140+ away
+    # Only this throw has been observed repeatedly falling short at this
+    # distance. A standing throw missing a duck does not establish its reach.
+    verified_far_distance = {(28, 8183): 175}
+    far_whiff = {}          # (opponent, startup move) -> observed misses beyond threshold
     far_note = [None]
     round_end = [0.0]       # when a health bar last hit 0: no pokes into the KO camera
 
@@ -2381,6 +2523,9 @@ def main():
         if seq is None:
             return
         escape["seq"] = None
+        if seq["st"] is None or not seq["cmd"]:
+            print("        ! throw startup or command unknown; escape excluded from learning")
+            return
         ok = me.get("CurrentHealth") >= seq["hp0"]
         if seq.get("hi") and not ok:
             ent = throw_ent(fchar, seq["st"], create=True)
@@ -2402,7 +2547,7 @@ def main():
             if wait_failed[seq["st"]] == 2:
                 print(f"  !    {seq['st']}: standing for the break has cost us twice - "
                       f"answering it like a command throw from now on")
-        st = throw_esc.setdefault(f"cmd{seq['cmd'] or 0}", {})
+        st = throw_esc.setdefault(f"cmd{seq['cmd']}", {})
         st.setdefault(seq["opt"], [0, 0])
         st[seq["opt"]][0] += 1 if ok else 0
         st[seq["opt"]][1] += 1
@@ -2451,6 +2596,8 @@ def main():
     prev_free = [True]      # were we free to act on the previous tick
     rounds = [0, 0]         # won, lost (a health bar reaching 0)
     prev_hp = [me.get("CurrentHealth"), foe.get("CurrentHealth")]
+    previous_fighters = None
+    skip_follow_kinds = ()
     last_hp = foe.get("CurrentHealth")
 
     def fire(kind, label, mv0, rem, pre=None):
@@ -2546,7 +2693,7 @@ def main():
                     print(f"  !    low holds caught with the wrong animation "
                           f"{wrong_hold[0]}/{wrong_hold[1]}: sending the hold's "
                           f"DOWN a frame before H from here")
-        elif e["after"] == e["mv0"]:
+        elif not ok and e["after"] == e["mv0"]:
             no_reaction += 1
             if e["kind"] == "poke" and by_kind.get("poke", [0, 0])[1] > 0:
                 by_kind["poke"][1] -= 1     # never came out: not a read poke
@@ -2573,6 +2720,7 @@ def main():
         # (char 31's 8009: three midp holds ended in our MoveType 5, 103 dmg).
         # Holds and guards both lose to it; remember it and step instead.
         if (pending and me.get("MoveType") == MT_THROWN
+                and me.get("MoveKind") == 10 and foe.get("MoveKind") == 4
                 and pending[-1]["kind"] in ("high", "midp", "midk", "low", "break")
                 and now - pending[-1]["t"] < 0.35
                 and now - throw_seen_t[0] > 0.5):
@@ -2634,8 +2782,8 @@ def main():
                                 print(f"        {e['label']} walked the wrong way (id "
                                       f"{my_mv}): facing flipped for the next one")
         hp = foe.get("CurrentHealth")
-        if pending and me.get("MoveType") == MT_HOLD_HIT and \
-                pending[-1]["kind"] != "jab":
+        if (pending and me.get("MoveType") == MT_HOLD_HIT and foe.get("MoveKind") == 11
+                and pending[-1]["kind"] in ("high", "midp", "midk", "low", "break")):
             e = pending[-1]
             if e["after"] is None:
                 e["after"] = my_mv
@@ -2680,6 +2828,10 @@ def main():
         CPU that never stands still kept us inverted for a whole match)."""
         nonlocal me, foe, me_side, foe_side
         me.refresh(); foe.refresh()
+        if min(me.get("CurrentHealth"), foe.get("CurrentHealth")) <= 0:
+            return
+        if any(side.get("MoveKind") in (*MK_STRIKES, MK_THROW, 4) for side in (me, foe)):
+            return
         me_idle = me.get("CurrentMove") == 0 and me.get("MoveKind") == 0
         foe_idle = foe.get("CurrentMove") == 0 and foe.get("MoveKind") == 0
         if not (me_idle or foe_idle):
@@ -2688,6 +2840,8 @@ def main():
         t0 = time.perf_counter()
         while time.perf_counter() - t0 < 0.2:
             me.refresh(); foe.refresh()
+            if any(side.get("MoveKind") in (*MK_STRIKES, MK_THROW, 4) for side in (me, foe)):
+                return
             if me_idle and me.get("CurrentMove") in FWD_IDS + BACK_IDS:
                 side_confirmed[0] = True
                 print(f"  side: confirmed - we are {me_side}")
@@ -2708,13 +2862,7 @@ def main():
     side_next = [0.0]
     if not side_confirmed[0] and not args.dry_run:
         side_before = me_side
-        for _ in range(8):                  # ~3 s: one of them idle -> tap right
-            me.refresh(); foe.refresh()
-            if me.get("CurrentHealth") > 0 and foe.get("CurrentHealth") > 0:
-                side_check()
-                if side_confirmed[0]:
-                    break
-            time.sleep(0.35)
+        side_check()                        # retry on idle ticks while playing
         if not side_confirmed[0]:
             print("  side: not confirmed yet (assuming P1); the idle probe keeps checking")
         elif me_side != side_before:
@@ -2839,6 +2987,7 @@ def main():
                     print(f"playing {me_side} (char {my_char}) after the side check; "
                           f"offence: poke = {args.poke}; combos: "
                           + "; ".join(f"{k}: {combo_table[k]}" for k in combo_seqs))
+            foe_sample_at = time.perf_counter()
             foe.refresh()
             me.refresh()
             sample_frame_time()
@@ -2858,18 +3007,27 @@ def main():
                 gauge_seen[side_name][1] = max(gauge_seen[side_name][1], gv)
             my_hp_now = me.get("CurrentHealth")
             foe_hp_now = foe.get("CurrentHealth")
+            fighters = (me.base, foe.base, me.get("CurrentCharacter"), foe.get("CurrentCharacter"))
+            # Compare HP only within a fight. After a KO the old object can
+            # briefly read 40 instead of 360 before the anchors move.
+            live_before = (fighters == previous_fighters
+                           and all(0 < hp <= 2000 for hp in prev_hp))
+            live_now = 0 < my_hp_now <= 2000 and 0 < foe_hp_now <= 2000
+            valid_bars = (0 <= my_hp_now <= 2000 and 0 <= foe_hp_now <= 2000
+                          and (my_hp_now > 0 or foe_hp_now > 0))
+            damage_taken = prev_hp[0] - my_hp_now if live_before and valid_bars else 0
             # a KO leaves the winner with health: both bars at 0 is the
             # object reset between matches (arcade: 7 "round lost, their hp
             # 0" in a 17-0 session, each right after "anchors moved")
-            if foe_hp_now == 0 and prev_hp[1] > 0 and my_hp_now > 0:
+            if live_before and foe_hp_now == 0 and 0 < my_hp_now <= 2000:
                 rounds[0] += 1
                 round_end[0] = now
                 print(f"  ===== ROUND WON  ({rounds[0]}-{rounds[1]}) our hp {my_hp_now}")
-            if my_hp_now == 0 and prev_hp[0] > 0 and foe_hp_now > 0:
+            if live_before and my_hp_now == 0 and 0 < foe_hp_now <= 2000:
                 rounds[1] += 1
                 round_end[0] = now
                 print(f"  ===== round lost ({rounds[0]}-{rounds[1]}) their hp {foe_hp_now}")
-            if 0 < my_hp_now <= 2000:
+            if live_now and live_before:
                 if my_hp_now > hp_max[0] or my_hp_now > prev_hp[0] + 50:
                     hp_max[0] = my_hp_now          # a new round refilled the bar
                 was_careful = careful[0]
@@ -2879,14 +3037,23 @@ def main():
                           f"often, no run-up attacks, no T first")
                 elif was_careful and not careful[0]:
                     print(f"  hp {my_hp_now}/{hp_max[0]}: back to normal offence")
+            # A follow-up can whiff while the foe is still playing the
+            # opener's stun. Only a new stun or new damage confirms a hit.
+            foe_open = foe.get("MoveKind") in (8, 9)
+            foe_lost_hp = live_before and 0 < foe_hp_now < prev_hp[1]
+            fresh_combo_hit = (
+                fighters == previous_fighters and min(my_hp_now, prev_hp[0]) > 0
+                and 0 < foe_hp_now <= prev_hp[1] <= 2000 and foe_open
+                and (prev_km[0] not in (8, 9)
+                     or (foe_lost_hp and me.get("Phase") in (PH_ACTIVE, PH_RECOVERY)))
+            )
+            if (fighters != previous_fighters or foe.get("MoveKind") not in skip_follow_kinds
+                    or min(my_hp_now, foe_hp_now) <= 0 or foe_hp_now > prev_hp[1]):
+                skip_follow_kinds = ()
+            previous_fighters = fighters
             prev_hp[:] = [my_hp_now, foe_hp_now]
-            if my_hp_now < last_my_hp and me.get("MoveType") in (0, 10, 13, 17):
-                pass                                # round end / reset, not a hit
-            elif my_hp_now < last_my_hp and last_my_hp - my_hp_now > 500:
-                pass                # a stale object between anchor moves read
-                                    # 43394 (twice in one run): not a hit
-            elif my_hp_now < last_my_hp:
-                d = last_my_hp - my_hp_now
+            if 0 < damage_taken <= 500 and me.get("MoveType") not in (0, 10, 13, 17):
+                d = damage_taken
                 fmv = foe.get("CurrentMove")
                 act = last_action[0] if now - last_action[1] < 0.8 else "nothing"
                 thrown = (me.get("MoveType") == MT_THROWN
@@ -2908,6 +3075,11 @@ def main():
                 if 125 <= my_mv_hit <= 135 or 70 <= my_mv_hit <= 79:
                     print(f"        HIT ON THE GROUND for {d} by move {fmv} "
                           f"(our state {my_mv_hit}, type {me.get('MoveType')})")
+                elif args.trace and not thrown and act == "nothing" and len(history) >= 2:
+                    _, prev_foe_mv, _, prev_phase, prev_my_mv, prev_my_type, _, _ = history[-2]
+                    print(f"        HIT for {d} with no recent action: "
+                          f"foe {prev_foe_mv} phase {prev_phase} -> {fmv} phase {foe.get('Phase')}, "
+                          f"us {prev_my_mv} type {prev_my_type} -> {my_mv_hit} type {me.get('MoveType')}")
                 if (thrown and throw_dumps[0] < 6 and args.trace
                         and (fmv != throw_dumps[1] or now - throw_dumps[2] > 3.0)):
                     throw_dumps[0] += 1
@@ -2917,16 +3089,21 @@ def main():
                     for (t, a, b, c, dd, ee, h1, h2) in history[-20:]:
                         print(f"          -{(now - t) * 60:6.1f}: foe {a:<6} k{b:<3} p{c} "
                               f"| me {dd:<6} t{ee} | {h1}/{h2}")
-            last_my_hp = my_hp_now
 
             mt = foe.get("MoveType")
             mv = foe.get("CurrentMove")
             ph = foe.get("Phase")
             fr = foe.get("CurrentMoveFrame")
             fchar = foe.get("CurrentCharacter")
+            counter_8165 = (my_char == 30 and fchar == 3
+                            and args.punish_throws and args.throw_answer == "crouch")
             kind = foe.get("MoveKind")
             if kind == MK_THROW:
                 throw_seen_t[0] = now
+            elif escape["seq"] is None and (not live_before or kind in MK_STRIKES
+                                             or now - throw_seen_t[0] > 0.35):
+                if last_throw_start[0] is not None:
+                    last_throw_start[:] = [None, None, None]
             if kind == MK_THROW and (prev_km[0] != MK_THROW or prev_km[1] != mv
                                      or fr < prev_km[2]):
                 throw_epoch[0] += 1
@@ -2983,12 +3160,69 @@ def main():
             # The old guard() slept for the whole duration, and that sleep is
             # where the CPU turned its run-up into a throw unseen. Now Free
             # stays down only while it is still the right answer.
+            mai_match = my_char == 30 and fchar == 3
+            early_guard = None
+            if (mai_match and live_now and not args.dry_run and kind in MK_STRIKES
+                    and ph in (PH_STARTUP, PH_ACTIVE)):
+                early_guard = mai_recovery_guard(mv, foe.get("StrikeType"),
+                                                 me.get("CurrentMove"), me.get("MoveType"),
+                                                 guarding["mv"] if guarding is not None
+                                                 and guarding.get("rush_fighters") == fighters else None)
+                if (guarding is not None and guarding["mv"] == 8064 and mv == 8065
+                        and foe.get("StrikeType") == 2
+                        and not HIT_REACTION[0] <= me.get("CurrentMove") < HIT_REACTION[1]):
+                    early_guard = "stand"
+            if early_guard and (guarding is None or guarding["mv"] != mv
+                                or guarding["crouch"] != (early_guard == "crouch")):
+                if guarding is not None and guarding["crouch"] and early_guard == "stand":
+                    inj.up(["down"])  # keep H held across the change of height
+                if zoning is not None:
+                    inj.up(zoning)
+                    zoning = None
+                if precrouch is not None:
+                    inj.up(precrouch)
+                    precrouch = None
+                start_strike_guard(early_guard == "crouch", mv, startup.get(fchar, mv))
+                if mv in CHAR3_RUSH_TYPES or mv in (176, 8085):
+                    guarding.update(rush_fighters=fighters, rush_type=foe.get("StrikeType"), last_rush=now)
+                print(f"  ={guards:<4} {STRIKE_TYPE[foe.get('StrikeType')]} -> {early_guard} guard  "
+                      f"move={mv} frame={fr}")
+                if combo["hp0"] is not None:
+                    combo_reset("guarding strike")
             if guarding is not None:
                 g = guarding
                 release = None
-                if kind == MK_THROW:
+                if "rush_fighters" in g:
+                    if not live_now or fighters != g["rush_fighters"]:
+                        release = "idle"
+                    elif kind == MK_THROW:
+                        release = "throw"
+                    elif (me.get("MoveType") in (MT_THROWN, 7)
+                          or (me.get("MoveType") == MT_HOLD_HIT and me.get("CurrentMove") != 8237)
+                          or HIT_REACTION[0] <= me.get("CurrentMove") < HIT_REACTION[1]):
+                        release = "newstrike"
+                    elif now >= g["until"]:
+                        release = "timeout"
+                    elif (kind in MK_STRIKES and mv == g["mv"]
+                          and foe.get("StrikeType") == g["rush_type"]):
+                        g["last_rush"] = now  # recovery can cancel into the next punch
+                    elif kind == 0 and mv == 0:
+                        if now - g["last_rush"] >= 2 * frame_ms[0] / 1000:
+                            release = "idle"
+                    else:
+                        release = "newstrike"
+                elif "jab_fighters" in g:
+                    if not live_now or g["jab_fighters"] != fighters:
+                        release = "idle"
+                    elif HIT_REACTION[0] <= me.get("CurrentMove") < HIT_REACTION[1]:
+                        release = "newstrike"      # let the normal stun-hold decision run
+                    else:
+                        release = jab_string_guard_release(
+                            g, mv, kind, ph, foe.get("StrikeType"), now, frame_ms[0])
+                elif kind == MK_THROW:
                     release = "throw"              # throws beat guard: move
-                elif kind in MK_STRIKES and ph == PH_RECOVERY and mv != 0:
+                elif (kind in MK_STRIKES and ph == PH_RECOVERY and mv != 0
+                      and not (mai_match and g["mv"] == mv == 8064)):
                     release = "recovery"
                 elif kind == 0 and mv == 0:
                     release = "idle"
@@ -3010,7 +3244,7 @@ def main():
                 if release == "runup":
                     startup.seen[(fchar, mv)] = max(startup.seen.get((fchar, mv), 0), 3)
                     startup.dirty = True
-                    unknown_seen[mv] = 3
+                    unknown_seen[fchar, mv] = startup.seen[fchar, mv]
                     print(f"        ={g['idx']} guard released: {mv} is a run-up "
                           f"({fr} frames, never active)")
                 elif release == "recovery" and args.punish_after_guard != "none":
@@ -3088,8 +3322,8 @@ def main():
                         time.sleep(0.003)
                     time.sleep(period)
                     continue
-                elif release == "throw":
-                    pass                           # handled just below
+                elif release in ("throw", "newstrike"):
+                    pass                           # respond to the new startup on this tick
                 else:
                     time.sleep(period)
                     continue
@@ -3098,6 +3332,8 @@ def main():
                 last_throw_seen[0] = now
             incoming_strike = (kind in MK_STRIKES and ph == PH_STARTUP
                                and mv != 0)
+            duck_high_kick = (incoming_strike and my_char == 30 and fchar == 3
+                              and mv == 8072 and foe.get("StrikeType") == 1)
             incoming_throw = (args.punish_throws and kind == MK_THROW
                               and ph == PH_STARTUP)
             my_type_now = me.get("MoveType")
@@ -3178,10 +3414,12 @@ def main():
             # they fell). So: press when our move is in RECOVERY (phase 2) -
             # the game buffers it to the first free frame - and if we still
             # end up idle with the input not taken, press it again at once.
-            if combo_seqs and not args.dry_run and foe.get("CurrentHealth") == 0                     and combo["hp0"] is not None:
-                combo_reset("round over")          # no S spam into the KO freeze
-            if combo_seqs and not args.dry_run and foe.get("CurrentHealth") > 0:
-                foe_open = kind in (8, 9)
+            if combo_seqs and not args.dry_run and combo["hp0"] is not None:
+                if foe_hp_now == 0:
+                    combo_reset("round over")
+                elif duck_high_kick:
+                    combo_reset("guarding high kick")
+            if combo_seqs and not args.dry_run and foe.get("CurrentHealth") > 0 and not duck_high_kick:
                 foe_down = kind == 12
                 my_kind = me.get("MoveKind")
                 in_strike = (my_type_now == MT_STRIKE and my_kind in MK_STRIKES
@@ -3193,13 +3431,54 @@ def main():
                 if combo["hp0"] is None:
                     if combo.get("skip_mv") is not None and my_mv_tick != combo["skip_mv"]:
                         combo["skip_mv"] = None        # we moved on: openers count again
-                    if foe_open and in_strike and combo.get("skip_mv") is None:
+                    # Minato vs char 25: 2K evades the throw, but a buffered P
+                    # can whiff into 8036 or be held by 8058. Take the grounded
+                    # hit and stay free until this stun ends.
+                    if (not skip_follow_kinds and fresh_combo_hit and in_strike
+                            and combo_auto and now - last_action[1] < 0.9):
+                        minato_match = my_char == 35 and fchar == 25
+                        if (minato_match and my_mv_tick == 181 and kind == 8
+                                and last_action[0] == "lowkick"):
+                            skip_follow_kinds = (8,)
+                            print("  +    2K hit grounded foe: stopping after the kick")
+                        elif (minato_match and my_mv_tick in (176, 178)
+                              and last_action[0] == "punish"):
+                            # 8110 twice caught 8130 in recovery after these light
+                            # punishes. Take the single hit and stay free to defend.
+                            skip_follow_kinds = (8, 9)
+                            print(f"  +    punish punch {my_mv_tick} landed: stopping after the punch")
+                        elif (my_char == 30 and my_mv_tick == 8108
+                              and (mai_match or (fchar == 5 and last_action[0] == "poke"))):
+                            skip_follow_kinds = (8, 9)
+                            print("  +    Mai: stopping after the 4P poke")
+                        elif (mai_match and my_mv_tick == 181 and kind == 9
+                              and last_action[0] == "lowkick"
+                              and not airborne_2k_in_range()):
+                            skip_follow_kinds = (8, 9)
+                            print("  +    Mai: stopping after 2K (airborne foe outside confirmed follow-up range)")
+                        elif (mai_match and my_mv_tick == 176 and kind == 9
+                              and last_action[0] in ("jab", "punish")):
+                            # The K did come out (8100), but all three airborne
+                            # follow-ups dealt zero and delayed the next defence.
+                            skip_follow_kinds = (8, 9)
+                            print("  +    Mai: stopping after the airborne jab")
+                    branch_key = None
+                    if combo_auto and my_char == 30 and fchar == 3 and now - last_action[1] < 0.9:
+                        if my_mv_tick == 181 and last_action[0] == "lowkick":
+                            branch_key = "2K hit"
+                        elif my_mv_tick == 176 and last_action[0] in ("jab", "punish"):
+                            branch_key = "jab hit"
+                    if (fresh_combo_hit and in_strike and not skip_follow_kinds
+                            and (branch_key is None or foe_lost_hp)
+                            and combo.get("skip_mv") is None):
                         # (an "air" opener from idle - they are airborne, we
                         # stand - is gone: a juggle has to be buffered in the
                         # launcher's recovery; pressed from idle it whiffed
                         # under the falling body 20+ times, 2 hits of 8-14)
                         rkey = my_mv_tick if (in_strike and my_mv_tick in combo_seqs) else "default"
-                        if (last_action[0] == "lowkick" and now - last_action[1] < 0.9
+                        if branch_key is not None:
+                            rkey = branch_key
+                        elif (last_action[0] == "lowkick" and now - last_action[1] < 0.9
                                 and "lowkick" in RECIPE_POOL.get(my_char, {})):
                             rkey = "lowkick"      # the throw-answer 2K hit: its own pool
                         recipe, seq = choose_recipe(rkey)
@@ -3225,10 +3504,11 @@ def main():
                         combo_stats["started"] += 1
                 if combo["hp0"] is not None:
                     cseq = combo["seq"]
+                    hit_branch = combo.get("rkey") in ("2K hit", "jab hit")
                     d_c, _ = distance()
                     # was the last input taken? our move id left the one we
                     # pressed it during
-                    if (combo.get("await_") and my_kind != 0
+                    if (combo.get("await_") and my_kind != 0 and (not hit_branch or in_strike)
                             and my_mv_tick not in (
                                 0, combo["last_mv"], WALK_FWD, WALK_BACK)):
                         # kind 0 would be the dance, not the move we pressed:
@@ -3262,7 +3542,16 @@ def main():
                     pin_r = (cc_pin.get(combo.get("recipe")) or {}).get(str(i_r))
                     gap_r = dts_r[i_r] if dts_r and i_r < len(dts_r) else 0.0
                     long_r = gap_r > 0.4 and pin_r is None
-                    if combo.get("await_") and waiting_ok and (foe_open or nxt_is_throw) \
+                    if hit_branch and nxt is not None:
+                        # The opener just reached them. Buffer its built-in
+                        # continuation even at the outer edge of 2K.
+                        if in_strike and my_mv_tick == combo["opener"] and foe_open:
+                            do_press = me.get("Phase") in (PH_ACTIVE, PH_RECOVERY)
+                        else:
+                            combo_reset("branch window closed")
+                    elif hit_branch and combo.get("await_") and not in_strike:
+                        combo_reset("branch not accepted")
+                    elif not hit_branch and combo.get("await_") and waiting_ok and (foe_open or nxt_is_throw) \
                             and now - combo["t"] > 0.07 \
                             and d_c <= args.combo_range:
                         # not taken yet: the buffer window is the tail of the
@@ -3272,11 +3561,17 @@ def main():
                         # and the juggle 6P was abandoned before we were even
                         # idle - 0.5 s after we are idle, or 1.2 s in all
                         t_first = combo.get("t_first") or combo["t"]
-                        if (now - t_first > 1.2) or (my_idle and now - t_first > 0.5) \
-                                or combo.get("again", 0) >= (12 if long_r else 3):
+                        retry_limit = 12 if long_r else 3
+                        retries_left = combo.get("again", 0) < retry_limit
+                        # Minato's buffered final P can start after 181/8091
+                        # finishes. Observe until timeout after the last tap.
+                        wait_for_punch = (my_char == 35 and combo["opener"] in (181, 8091)
+                                          and nxt is None and combo.get("tok") == "P")
+                        if (now - t_first > 1.2 or (my_idle and now - t_first > 0.5)
+                                or (not retries_left and not wait_for_punch)):
                             combo_reset(f"{combo.get('tok', '?')} not accepted "
                                         f"({combo.get('again', 0) + 1}x, {now - t_first:.2f}s)")
-                        else:
+                        elif retries_left:
                             combo["again"] = combo.get("again", 0) + 1
                             combo["i"] -= 1
                             nxt = cseq[combo["i"]]
@@ -3326,8 +3621,12 @@ def main():
                         if zoning is not None:
                             inj.up(zoning); zoning = None
                         in_string[0] = combo["i"] > 0
-                        tok = combo_press(nxt)
+                        tok = combo_press(nxt, confirm_punch=nxt[2] in ("P", "236P"),
+                                          branch_from=combo["opener"] if hit_branch else None)
                         in_string[0] = False
+                        if tok is None:
+                            combo_reset("branch window closed" if hit_branch else "punch window closed")
+                            continue
                         combo["i"] += 1
                         combo["last_mv"] = my_mv_tick
                         # combo_press stamps the instant the button went down.
@@ -3398,8 +3697,8 @@ def main():
                             and now - last_answer["t"] < 1.5):
                         record_answer(False)
                     key = f"{st_mv}/{mv} cmd {st_cmd} {throw_class(st_cmd, st_hml)}"
-                    far_whiff[st_mv] = 0            # it reached us after all
-                    if far_note[0] == st_mv:
+                    far_whiff.pop((fchar, st_mv), None)
+                    if far_note[0] == (fchar, st_mv):
                         far_note[0] = None
                     escape.update(mv=mv, t=now, hp=me.get("CurrentHealth"), key=key)
                     escape["tries"] += 1
@@ -3485,16 +3784,30 @@ def main():
                 my_mv_now = me.get("CurrentMove")
                 my_free = (me.get("MoveType") in (MT_IDLE, MT_STRIKE)
                            and my_mv_now in (0, WALK_FWD, WALK_BACK))
-                if (my_free and not prev_free[0] and kind == 0 and mv == 0
-                        and not args.dry_run and my_mv_now == 0):
-                    # just back on our feet: the sides may have swapped
-                    probe_facing()
-                prev_free[0] = my_free
                 foe_idle = (kind == 0 and mv in (0, 1, 2, 3, 10, 31, 33, 39))
                 d_now, _ = distance()
                 d_reach = danger_reach() if not args.dry_run else None
                 in_danger = (d_reach is not None and foe_idle
                              and d_now <= d_reach + 25)
+                # 8036 grabs standing, but 8039 grabs crouching in six frames.
+                # From neutral we can still answer 8036 with 2K; from a held
+                # crouch we were still rising when 8039 connected.
+                stand_at_wall = my_char == 35 and fchar == 25 and args.throw_answer == "crouch"
+                if stand_at_wall and in_danger and now < cornered[0]:
+                    if precrouch is not None:
+                        inj.up(precrouch)
+                        precrouch = None
+                    if zoning is not None:
+                        inj.up(zoning)
+                        zoning = None
+                    prev_free[0] = my_free
+                    time.sleep(period)
+                    continue
+                if (my_free and not prev_free[0] and kind == 0 and mv == 0
+                        and not args.dry_run and my_mv_now == 0):
+                    # just back on our feet: the sides may have swapped
+                    probe_facing()
+                prev_free[0] = my_free
                 ct_mode = ("idle" if my_mv_now == 0 else
                            "walk" if (my_mv_now in BACK_IDS and zoning is not None) else None)
                 if (args.close_throw_range > 0 and foe_idle and ct_mode is not None
@@ -3564,7 +3877,7 @@ def main():
                     print(f"  <    wake-up: walking back (dist {d_now:.0f})")
                     time.sleep(period)
                     continue
-                if (kind == 8 and args.poke != "none" and not args.dry_run
+                if (kind == 8 and not skip_follow_kinds and args.poke != "none" and not args.dry_run
                         and combo["hp0"] is None
                         and my_free and my_mv_now == 0 and d_now <= args.poke_max
                         and now - last_fire > 0.20 and now - last_poke[0] > 0.30):
@@ -3592,6 +3905,7 @@ def main():
                         and now - round_end[0] > 4.0    # KO camera + intro: 23 dead pokes read
                                                         # as misses and tripped the throttle
                         and now - last_fire > 0.3 and foe_idle and not in_danger
+                        and (not counter_8165 or now - last_throw_seen[0] > 1.0)
                         and me.get("CurrentMove") == 0
                         and args.poke_min <= d_now <= min(args.poke_max, args.jab_reach)):
                     if zoning is not None:
@@ -3604,7 +3918,13 @@ def main():
                     continue
                 if args.zone and not args.dry_run and my_free and foe_idle \
                         and now >= cornered[0]:
-                    if zoning is None and d_now < max(args.zone, (d_reach or 0) + 25):
+                    zone_in, zone_out = args.zone, args.zone_out
+                    if counter_8165 and d_reach is None:
+                        # Leave a walk's worth of space, but stop retreating
+                        # while the jab can still intercept the next lunge.
+                        zone_out = min(zone_out, args.jab_reach)
+                        zone_in = max(0, zone_out - max(0, args.zone_out - args.zone))
+                    if zoning is None and d_now < max(zone_in, (d_reach or 0) + 25):
                         zoning = back_names()
                         inj.down(zoning)
                         zone_t0[:] = [now, d_now]
@@ -3625,7 +3945,8 @@ def main():
                             inj.up(zoning)
                             zoning = None
                             cornered[0] = now + 3.0
-                            print("  cornered: no room to back off, poking instead")
+                            print("  cornered: staying upright for the throw mix-up" if stand_at_wall
+                                  else "  cornered: no room to back off")
                             time.sleep(period)
                             continue
                         # the walk id is the truth about which way we went
@@ -3639,7 +3960,7 @@ def main():
                             zone_flip[:] = [now, zone_flip[1] + 1]
                             zoning = back_names()
                             inj.down(zoning)
-                        elif d_now >= args.zone_out:
+                        elif d_now >= zone_out:
                             inj.up(zoning)
                             zoning = None
                     time.sleep(period)
@@ -3667,20 +3988,27 @@ def main():
             if zoning is not None:                 # something is coming
                 inj.up(zoning)
                 zoning = None
-                if kind in MK_STRIKES:
+                if kind in MK_STRIKES and not duck_high_kick:
                     # a hold from a walk is 1/3: back held for seconds is
                     # "guard", and down+H on top of it is a crouch guard
                     # (271), not 1H. Let the game see the release first.
-                    t_w = time.perf_counter()
-                    while time.perf_counter() - t_w < 0.050:
-                        me.refresh()
-                        if me.get("CurrentMove") not in FWD_IDS + BACK_IDS:
-                            break
-                        time.sleep(0.002)
-                    time.sleep(0.008)
-                else:
+                    startup_frame = startup.get(fchar, mv)
+                    left = None if startup_frame is None else startup_frame - fr
+                    age_ms = (time.perf_counter() - foe_sample_at) * 1000
+                    # Only spend up to 58 ms settling the walk if there will
+                    # still be time to probe and hold afterwards.
+                    if hold_probe_wait(left, frame_ms[0], input_lag[0], age_ms + 58,
+                                       args.min_remaining, False, vert_lead[0]) is not None:
+                        t_w = time.perf_counter()
+                        while time.perf_counter() - t_w < 0.050:
+                            me.refresh()
+                            if me.get("CurrentMove") not in FWD_IDS + BACK_IDS:
+                                break
+                            time.sleep(0.002)
+                        time.sleep(0.008)
+                elif kind not in MK_STRIKES:
                     time.sleep(0.012)   # else back is still down and P comes out as 4P
-            if not armed or now - last_fire < args.cooldown:
+            if (not armed or now - last_fire < args.cooldown) and not duck_high_kick:
                 if not (kind == MK_THROW and ph == PH_STARTUP
                         and throw_epoch[0] != answered_epoch[0]):
                     time.sleep(period)
@@ -3708,6 +4036,10 @@ def main():
                      and my_move not in (0, WALK_FWD, WALK_BACK) + GUARD_MOVES)
                     or my_move in CROUCH_MOVES)     # 3rd time: inputs from
                                                     # 125-135 come out as 80-91
+            if duck_high_kick and my_type in (MT_IDLE, MT_STRIKE):
+                # Hold the keys during our recovery so guard is already down
+                # on the first actionable frame. 8045 was still busy at frame 15.
+                busy = False
             if precrouch is not None and (incoming_strike or incoming_throw):
                 # sitting under a fast throw's reach: a strike needs us up
                 # (holds are skipped from 10/13); a standing throw wants
@@ -3763,15 +4095,19 @@ def main():
                     # unanswered, which is how a 22-0 run ended
                     time.sleep(period)
                     continue
-                if far_whiff.get(mv, 0) >= 3 and dist >= 140:
+                throw_key = (fchar, mv)
+                far_distance = verified_far_distance.get(throw_key)
+                if (far_distance is not None and dist >= far_distance
+                        and far_whiff.get(throw_key, 0) >= 3 and pos_ok[0]
+                        and now - pos_suspect[0] > 5.0 and throw_cost(fchar, mv) == 0):
                     # char 28's 8183 was started from 175-185 sixty times in a
                     # row; every duck answered air and the round ran out on
                     # the clock. Out there it cannot reach us: let it whiff
                     # and keep the poke / zoning logic running instead
-                    if far_note[0] != mv:
-                        far_note[0] = mv
-                        print(f"  ~    throw {mv} whiffed {far_whiff[mv]}x in a row from "
-                              f"{dist:.0f}: out of its reach - not answering it from 140+")
+                    if far_note[0] != throw_key:
+                        far_note[0] = throw_key
+                        print(f"  ~    throw {mv} missed {far_whiff[throw_key]}x at "
+                              f"{far_distance}+; skipping at distance {dist:.0f}")
                     time.sleep(period)
                     continue
                 mv0 = me.get("CurrentMove")
@@ -3781,7 +4117,10 @@ def main():
                 answer = args.throw_answer
                 t_cmd, t_hml = throw_cmd.get(mv, (None, None))
                 t_cls = throw_class(t_cmd, t_hml)
-                if answer == "crouch" and t_cls in ("low", "T"):
+                if (answer == "crouch" and my_char == 35 and fchar == 25
+                        and mv == 8039 and t_cls == "low"):
+                    answer = "wait"
+                elif answer == "crouch" and t_cls in ("low", "T"):
                     # 2T grabs crouchers only and we stand; the plain T we
                     # escape by pressing T as it grabs (4/4). Stay put, and
                     # punish the whiff. Unless this one's break keeps
@@ -3805,6 +4144,17 @@ def main():
                         answer = "jab"      # close, slow, and we are standing
                                             # still (a walk turns P into 4P/6P
                                             # and loses the race by a frame)
+                    elif counter_8165 and mv == 8165 and t_hml == 1:
+                        # 2K stays low while the throw advances. Allow for
+                        # Mai's slower observed kick (17 f), lag and sample age.
+                        checked_at = time.perf_counter()
+                        age_ms = (checked_at - foe_sample_at) * 1000
+                        kick_ready = (t_left is not None and
+                                      (t_left - 17) * frame_ms[0] >= input_lag[0] + age_ms + frame_ms[0])
+                        in_range = pos_ok[0] and checked_at - pos_suspect[0] > 1.0 and 0 < dist <= 220
+                        can_kick = (my_type in (MT_IDLE, MT_STRIKE)
+                                    and my_move in (0, WALK_BACK, WALK_FWD))
+                        answer = "lowkick" if kick_ready and in_range and can_kick else "duck"
                     elif t_hml == 1 or t_hml is None:
                         # a standing throw grabs nothing on a croucher. Down
                         # ALONE is a sidestep in DOA6 (ids 31/32, grabbed 42
@@ -3821,6 +4171,7 @@ def main():
                     else:
                         answer = pick_answer(fchar, mv, "back")
                 if answer in ("back", "side", "duck", "lowkick", "hopkick", "wait"):
+                    action_taken = answer
                     if not close_throw["done"]:
                         close_throw["done"] = True  # our T was cut short by this
                                                     # answer: neither a hit nor a miss
@@ -3894,14 +4245,14 @@ def main():
                         # crouch each time; 32 ducks, none came out)
                         if whiffed and answer == "duck":
                             record_answer(True)
-                        if whiffed:
+                        if whiffed and far_distance is not None:
                             # "out of reach" only if it is STILL far when it
                             # grabs air: char 3's 8165 (23 f) dashes in from
                             # 150 and whiffed on our crouch three times - the
                             # old test then stopped answering it, and it grabbed
                             d_w, _ = distance()
-                            far_whiff[mv] = (far_whiff.get(mv, 0) + 1
-                                             if dist >= 140 and d_w >= 140 else 0)
+                            far_whiff[throw_key] = (far_whiff.get(throw_key, 0) + 1
+                                                   if min(dist, d_w) >= far_distance else 0)
                         note = ("" if crouched or not key else "  (no crouch id)") \
                                + ("  (facing flipped)" if flipped_d else "") \
                                + ("  (down re-pressed)" if down_again else "") \
@@ -3927,6 +4278,7 @@ def main():
                                 by_kind.setdefault("punish", [0, 0])[1] += 1
                                 fire("punish", "~ duck punish", me.get("CurrentMove"),
                                      None, pre)
+                                action_taken = "punish"
                                 note += f"  (whiffed) -> {btn} @{d2:.0f}"
                     elif answer in ("lowkick", "hopkick"):
                         note = ""
@@ -3939,7 +4291,7 @@ def main():
                     last_fire = time.perf_counter()
                     armed = False
                     ducked += 1
-                    last_action[:] = [answer, last_fire]
+                    last_action[:] = [action_taken, last_fire]
                     print(f"  ~    throw {mv:<6} -> {answer:<7} dist={dist:.0f} "
                           f"frame={fr} left={t_left if t_left is not None else '?'}"
                           f"  [cmd {t_cmd} h/m/l {t_hml} {t_cls}]{note}")
@@ -3989,10 +4341,10 @@ def main():
                              None, pre)
                         last_action[:] = ["punish", time.perf_counter()]
                         note = f"  -> {btn} @{d2:.0f}"
-                if whiffed:
+                if whiffed and far_distance is not None:
                     d_w, _ = distance()
-                    far_whiff[mv] = (far_whiff.get(mv, 0) + 1
-                                     if dist >= 140 and d_w >= 140 else 0)
+                    far_whiff[throw_key] = (far_whiff.get(throw_key, 0) + 1
+                                           if min(dist, d_w) >= far_distance else 0)
                 print(f"  ~    throw {mv:<6} -> step    dist={dist:.0f} "
                       f"frame={fr} left={t_left if t_left is not None else '?'}"
                       f"{'  (their throw whiffed)' if whiffed else ''}{note}")
@@ -4046,17 +4398,21 @@ def main():
                 time.sleep(period)
                 continue
             known = startup.get(fchar, mv)
+            # Standing guard repeatedly lost to this high kick during the
+            # Mai matchup. Use down + H through its active phase.
             excepted = mv in set(exceptions.get(str(fchar), [])) | set(exceptions.get("*", []))
-            block = st in guard_types or excepted \
+            block = duck_high_kick or st in guard_types or excepted \
                 or mv in nohold_seen.get(str(fchar), ())
 
             if known is None:
                 if fr <= 2:                     # once per sighting
-                    unknown_seen[mv] = startup.note_unknown(fchar, mv)
+                    unknown_seen[fchar, mv] = startup.note_unknown(fchar, mv)
                 else:
-                    unknown_seen.setdefault(mv, startup.seen.get((fchar, mv), 0))
+                    unknown_seen.setdefault((fchar, mv), startup.seen.get((fchar, mv), 0))
             is_runup = (known is None and args.approach_attack != "none"
-                        and not careful[0] and unknown_seen.get(mv, 0) >= 3)
+                        and not block and not stun_hold_ok and not careful[0]
+                        and unknown_seen.get((fchar, mv), 0) >= 3
+                        and (my_char != 30 or args.unknown != "guard" or fr >= 32))
             if is_runup and dist > args.approach_range and fr >= 18                     and mv in LUNGE_PRECURSORS and me.get("CurrentMove") == 0:
                 # 188 -> 8149 -> 8183: 23 frames of run-up, then a lunge that
                 # covers 250 units in 15 frames and grabs crouchers. Nothing
@@ -4099,7 +4455,7 @@ def main():
                 approach_hits[0] += 1
                 last_action[:] = ["approach", last_fire]
                 print(f"  >    run-up {mv:<6} -> {what:<6} "
-                      f"dist={dist:.0f} frame={fr}  (seen {unknown_seen[mv]}x "
+                      f"dist={dist:.0f} frame={fr}  (seen {unknown_seen[fchar, mv]}x "
                       f"across sessions, never active)")
                 time.sleep(period)
                 continue
@@ -4122,44 +4478,36 @@ def main():
                     time.sleep(period)
                     continue
             remaining = (known - fr) if known is not None else None
+            # Minato was hit probing facing for the jab and again for its
+            # third punch after releasing guard on the first transition.
+            guard_jab = (my_char == 35 and fchar == 25 and args.hold_mode == "4way"
+                         and st == 0 and mv in CHAR25_JAB_STRING and not stun_hold_ok
+                         and not (args.break_hold and gauge_now() >= break_need[0]))
+            if guard_jab:
+                block = True
 
             # A hold needs (input lag + ~4 frames of catch window) before the
             # strike goes active; a guard only needs the lag. When the frames
             # left are not enough for the hold, BLOCK instead of doing nothing
             # - under a 90 ms lag that is most 11-13 frame moves.
-            late_guard = False
-            if remaining is not None and not block:
-                need = (max(args.min_remaining, round(input_lag[0] / (1000 / 60)) + 3)
-                        if input_lag[0] > 80 else args.min_remaining)
-                if remaining < need:
-                    block = late_guard = True
-                    skipped_late += 1
-            if block and stun_hold_ok:
-                # a guard does nothing in a stun; the hold is the only input
-                # the game takes there, so throw it even when it looks late
-                block = False
-                if late_guard:
-                    skipped_late -= 1
-                    late_guard = False
+            age_ms = (time.perf_counter() - foe_sample_at) * 1000
+            o_wait = hold_probe_wait(remaining, frame_ms[0], input_lag[0], age_ms,
+                                     args.min_remaining, stun_hold_ok, vert_lead[0])
+            late_guard = o_wait is None and not block
+            if late_guard:
+                skipped_late += 1
+            block = (block or late_guard) and not stun_hold_ok
 
             if block:
-                crouch = foe.get("HighMidLowGround") == 3
-                names = ["down"] if crouch else []
-                inj.down(names + ["free"])
-                up_at = time.perf_counter()
-                guards += 1
-                guarding = {"names": names, "mv": mv, "t0": up_at,
-                            "until": up_at + 0.8, "crouch": crouch,
-                            "known": known, "idx": guards}
-                last_fire = up_at
-                armed = False
-                last_action[:] = ["guard", up_at]
+                crouch = duck_high_kick or (not guard_jab and foe.get("HighMidLowGround") == 3)
+                start_strike_guard(crouch, mv, known, jab_fighters=fighters if guard_jab else None)
                 print(f"  ={guards:<4} {STRIKE_TYPE[st]:<11} -> "
                       f"{'crouch' if crouch else 'stand':<6} guard  move={mv:<6} "
                       f"frame={fr:<3} remaining={remaining if remaining is not None else '?':<3} "
-                      f"dist={dist:.0f} lat={(up_at - now) * 1000:.1f}ms"
+                      f"dist={dist:.0f} lat={(last_fire - now) * 1000:.1f}ms"
                       f"{'  (startup unknown - learning)' if known is None else ''}"
-                      f"{'  (too late to hold: block)' if late_guard else ''}")
+                      f"{'  (fast jab)' if guard_jab else ''}"
+                      f"{f'  (hold too late: sample {age_ms:.0f}ms old, lag {input_lag[0]:.0f}ms)' if late_guard else ''}")
                 time.sleep(period)
                 continue
 
@@ -4169,12 +4517,6 @@ def main():
 
             if remaining is not None:
                 if remaining > args.window:
-                    time.sleep(period)
-                    continue
-                need = max(args.min_remaining, round(input_lag[0] / (1000 / 60)) + 3)                     if input_lag[0] > 80 else args.min_remaining
-                if remaining < need and not stun_hold_ok:
-                    skipped_late += 1
-                    armed = False
                     time.sleep(period)
                     continue
 
@@ -4202,15 +4544,23 @@ def main():
             # wait for the walk id as long as the game actually takes to show
             # it (42 ms normally; ~90 ms in one match, when every probe timed
             # out and 31 of 32 holds came out mirrored), plus a frame
-            lag = input_lag[0] / 1000
-            o_wait = min(0.15, lag + 0.025) if (remaining is None or remaining >= 9)                 else min(0.10, lag + 0.005)
-            if input_lag[0] > 80 or in_stun_now:
-                o_wait = 0.0        # waiting for the walk id would cost 5+ frames:
-                                    # trust the (now 0.7 s) probe and press at once.
-                                    # In stun we cannot walk, so there is no
-                                    # walk id to wait for either
+            if in_stun_now:
+                o_wait = 0.0
+            # All eight missed low holds in this matchup followed a facing
+            # correction on a kick. Low punches still caught after a flip.
+            flipped_low_kick = st == 5 and holds["low"] == (-1, -1)
+            flipped_high_punch = st == 0 and mv in (188, 190, 8116) and holds["high"] == (-1, 1)
+            guard_on_flip = (my_char == 35 and fchar == 25
+                             and args.hold_mode == "4way" and not in_stun_now
+                             and not use_break and (flipped_low_kick or flipped_high_punch))
             pressed_at, flipped = oracle_hold(kind, "special" if use_break else "free",
-                                              wait=o_wait)
+                                              wait=o_wait, guard_on_flip=guard_on_flip)
+            if pressed_at is None:
+                start_strike_guard(flipped_low_kick, mv, known)
+                stance = "crouch" if flipped_low_kick else "stand"
+                print(f"  ={guards:<4} {STRIKE_TYPE[st]} -> {stance} guard  move={mv} (facing flipped)")
+                time.sleep(period)
+                continue
             if use_break:
                 breaks[0] += 1
                 gauge_spent[0] += args.gauge_max // 2
@@ -4288,11 +4638,10 @@ def main():
             print(f"  learned {learned_now} new startup value(s) -> startup.json")
         if skipped_unknown:
             print(f"  {skipped_unknown} skipped: startup unknown")
-        never = {m: n for m, n in unknown_seen.items()
-                 if startup.get(foe.get("CurrentCharacter"), m) is None}
+        never = {key: n for key, n in unknown_seen.items() if startup.get(*key) is None}
         if never:
-            print("  guarded but still no startup learned (move id x times): "
-                  + "  ".join(f"{m}x{n}" for m, n in sorted(never.items())))
+            print("  still no startup learned (character/move x sightings): "
+                  + "  ".join(f"{c}/{m}x{n}" for (c, m), n in sorted(never.items())))
         if skipped_late:
             print(f"  {skipped_late} declined as too late")
         if skipped_stun:
@@ -4402,8 +4751,8 @@ def main():
             print(f"  {probe_dirty_n[0]} probes settled the facing right after a side swap "
                   f"(hold throw / thrown / new opponent / round start); "
                   f"{swap_flips[0]} swaps seen in the positions across a throw / knockdown")
-            print(f"  {facing_fixes[0]} holds had their facing corrected by the "
-                  f"pretap probe (the X-sign guess was wrong)")
+            print(f"  {hold_facing_fixes[0]} holds had their facing corrected by the "
+                  f"pretap probe ({facing_fixes[0]} facing corrections in total)")
         if keys_held_count[0]:
             print(f"  [!] {keys_held_count[0]} holds were fired while a bound "
                   f"key was ALREADY DOWN (a hand on the keyboard, or a pad) - "
